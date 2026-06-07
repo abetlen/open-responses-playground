@@ -344,7 +344,7 @@ type Settings = {
 };
 
 const INITIAL_SETTINGS: Settings = {
-  model: "gpt-4.1",
+  model: "gpt-5.5",
   instructions: "",
   background: null,
   contextManagement: "",
@@ -2566,7 +2566,7 @@ const ResponsesParameterForm = ({
             label="model"
             value={draft.model}
             onChange={(value) => updateDraft("model", value)}
-            placeholder="gpt-4.1"
+            placeholder="gpt-5.5"
             inputRef={modelRef}
           />
           <TextareaInput
