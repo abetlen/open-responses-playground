@@ -21,6 +21,7 @@ import {
   Paperclip,
   Sun,
   Moon,
+  FileAudio,
 } from "lucide-react";
 
 import { Dialog, Tab } from "@headlessui/react";
@@ -56,9 +57,19 @@ type PlaygroundUserImageContentBlock = {
   };
 };
 
+type PlaygroundUserFileContentBlock = {
+  type: "input_file";
+  filename?: string;
+  file_data?: string;
+  file_id?: string;
+  file_url?: string;
+  mime_type?: string;
+};
+
 type PlaygroundUserContentBlock =
   | PlaygroundUserTextContentBlock
-  | PlaygroundUserImageContentBlock;
+  | PlaygroundUserImageContentBlock
+  | PlaygroundUserFileContentBlock;
 
 type AssistantTextContentBlock = {
   type: "text";
@@ -119,6 +130,13 @@ type ResponseRequestMessage = {
     | (
         | { type: "input_text"; text: string }
         | { type: "input_image"; image_url: string }
+        | {
+            type: "input_file";
+            filename?: string;
+            file_data?: string;
+            file_id?: string;
+            file_url?: string;
+          }
         | { type: "output_text"; text: string }
         | { type: "refusal"; refusal: string }
       )[];
@@ -1122,7 +1140,15 @@ const serializeMessageContentForResponse = (
   }
 
   const parts: Array<
-    { type: "input_text"; text: string } | { type: "input_image"; image_url: string }
+    | { type: "input_text"; text: string }
+    | { type: "input_image"; image_url: string }
+    | {
+        type: "input_file";
+        filename?: string;
+        file_data?: string;
+        file_id?: string;
+        file_url?: string;
+      }
   > = [];
 
   for (const part of message.content) {
@@ -1131,10 +1157,33 @@ const serializeMessageContentForResponse = (
       continue;
     }
 
-    parts.push({
-      type: "input_image",
-      image_url: part.image_url.url,
-    });
+    if (part.type === "image_url") {
+      parts.push({
+        type: "input_image",
+        image_url: part.image_url.url,
+      });
+      continue;
+    }
+
+    if (!part.file_data && !part.file_id && !part.file_url) {
+      continue;
+    }
+
+    const inputFilePart = pruneUndefined({
+      type: "input_file",
+      filename: optionalString(part.filename ?? ""),
+      file_data: optionalString(part.file_data ?? ""),
+      file_id: optionalString(part.file_id ?? ""),
+      file_url: optionalString(part.file_url ?? ""),
+    }) as {
+      type: "input_file";
+      filename?: string;
+      file_data?: string;
+      file_id?: string;
+      file_url?: string;
+    };
+
+    parts.push(inputFilePart);
   }
 
   return parts;
@@ -1551,6 +1600,171 @@ const ImageEdit = ({
   );
 };
 
+const getAudioPreviewUrl = (file: PlaygroundUserFileContentBlock) => {
+  if (file.file_url) {
+    return file.file_url;
+  }
+
+  if (file.file_data?.startsWith("data:")) {
+    return file.file_data;
+  }
+
+  if (file.file_data && file.mime_type?.startsWith("audio/")) {
+    return `data:${file.mime_type};base64,${file.file_data}`;
+  }
+
+  return "";
+};
+
+const AudioFileEdit = ({
+  file,
+  setFile,
+  deleteFile,
+}: {
+  file: PlaygroundUserFileContentBlock;
+  setFile: (file: PlaygroundUserFileContentBlock) => void;
+  deleteFile: () => void;
+}) => {
+  const [editing, setEditing] = useState(false);
+  const [source, setSource] = useState<"file_data" | "file_url" | "file_id">(
+    file.file_id ? "file_id" : file.file_url ? "file_url" : "file_data"
+  );
+  const audioUrl = getAudioPreviewUrl(file);
+  const label = file.filename || file.file_id || file.file_url || "Audio file";
+
+  useEffect(() => {
+    if (!file.file_data && !file.file_url && !file.file_id) {
+      setEditing(true);
+    }
+  }, [file.file_data, file.file_url, file.file_id]);
+
+  return (
+    <>
+      {!editing ? (
+        <div className="w-full relative px-2 group">
+          <div className="absolute top-0 right-0 px-2 group-hover:opacity-100 opacity-20">
+            <button
+              className="text-white z-50 bg-black p-4"
+              onClick={() => setEditing(true)}
+            >
+              <Pencil className="w-5 h-5" />
+            </button>
+            <button
+              className="text-white z-50 bg-black p-4"
+              onClick={deleteFile}
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <div className="flex flex-col gap-2 p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+            <div className="flex items-center gap-2 font-bold text-sm">
+              <FileAudio className="w-5 h-5" />
+              <span className="break-all">{label}</span>
+            </div>
+            {audioUrl && (
+              <audio controls src={audioUrl} className="w-full" />
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          <select
+            value={source}
+            onChange={(e) => setSource(e.target.value as typeof source)}
+            className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
+          >
+            <option value="file_data">Local audio file</option>
+            <option value="file_url">Audio URL</option>
+            <option value="file_id">File ID</option>
+          </select>
+          {source === "file_data" && (
+            <div className="flex items-center gap-2">
+              <label className="p-2 cursor-pointer rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700">
+                <Paperclip className="w-5 h-5 text-slate-600 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-300" />
+                <input
+                  type="file"
+                  accept="audio/*,.aac,.flac,.m4a,.mp3,.ogg,.wav,.webm"
+                  hidden={true}
+                  onChange={(e) => {
+                    const selectedFile = e.target.files?.[0];
+                    if (!selectedFile) {
+                      return;
+                    }
+
+                    const reader = new FileReader();
+                    reader.onload = function (event) {
+                      const dataUrl = event.target?.result as string;
+                      setFile({
+                        type: "input_file",
+                        filename: selectedFile.name,
+                        file_data: dataUrl,
+                        mime_type: selectedFile.type || "audio/mpeg",
+                      });
+                      setEditing(false);
+                    };
+                    reader.readAsDataURL(selectedFile);
+                  }}
+                />
+              </label>
+              <span className="text-sm text-slate-500 dark:text-slate-400 break-all">
+                {file.filename || "Choose audio file"}
+              </span>
+            </div>
+          )}
+          {source === "file_url" && (
+            <input
+              type="url"
+              className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
+              value={file.file_url ?? ""}
+              onChange={(e) =>
+                setFile({
+                  type: "input_file",
+                  file_url: e.target.value,
+                  filename: file.filename,
+                })
+              }
+              placeholder="https://example.com/audio.mp3"
+              autoFocus={true}
+            />
+          )}
+          {source === "file_id" && (
+            <input
+              type="text"
+              className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
+              value={file.file_id ?? ""}
+              onChange={(e) =>
+                setFile({
+                  type: "input_file",
+                  file_id: e.target.value,
+                  filename: file.filename,
+                })
+              }
+              placeholder="file_..."
+              autoFocus={true}
+            />
+          )}
+          <div className="flex">
+            {(file.file_data || file.file_url || file.file_id) && (
+              <button
+                onClick={() => setEditing(false)}
+                className="p-2 dark:text-slate-400 dark:hover:text-slate-300"
+              >
+                <Check className="w-5 h-5" />
+              </button>
+            )}
+            <button
+              onClick={deleteFile}
+              className="p-2 dark:text-slate-400 dark:hover:text-slate-300"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
+
 const ChatMessage = ({
   message,
   setMessage,
@@ -1759,37 +1973,37 @@ const ChatMessage = ({
                     {item.type === "text" ? (
                       <ContentArea
                         role={message.role}
-	                        value={item.text}
-	                        onChange={(value) => {
-	                          if (!Array.isArray(message.content)) return;
-	                          const newMessage = {
-	                            ...message,
-	                            content: message.content.map((c, idx) =>
+                        value={item.text}
+                        onChange={(value) => {
+                          if (!Array.isArray(message.content)) return;
+                          const newMessage = {
+                            ...message,
+                            content: message.content.map((c, idx) =>
                               idx === index ? { ...c, text: value } : c
                             ),
                           };
                           setMessage(newMessage);
                         }}
                       />
-                    ) : (
+                    ) : item.type === "image_url" ? (
                       <>
-	                        <ImageEdit
-	                          url={item.image_url.url}
-	                          setUrl={(url: string) => {
-	                            if (!Array.isArray(message.content)) return;
-	                            const newMessage = {
-	                              ...message,
-	                              content: message.content.map((c, idx) =>
+                        <ImageEdit
+                          url={item.image_url.url}
+                          setUrl={(url: string) => {
+                            if (!Array.isArray(message.content)) return;
+                            const newMessage = {
+                              ...message,
+                              content: message.content.map((c, idx) =>
                                 idx === index ? { ...c, image_url: { url } } : c
                               ),
                             };
                             setMessage(newMessage);
-	                          }}
-	                          deleteImage={() => {
-	                            if (!Array.isArray(message.content)) return;
-	                            const newMessage = {
-	                              ...message,
-	                              content: message.content.filter(
+                          }}
+                          deleteImage={() => {
+                            if (!Array.isArray(message.content)) return;
+                            const newMessage = {
+                              ...message,
+                              content: message.content.filter(
                                 (c, idx) => idx !== index
                               ),
                             };
@@ -1797,6 +2011,30 @@ const ChatMessage = ({
                           }}
                         />
                       </>
+                    ) : (
+                      <AudioFileEdit
+                        file={item}
+                        setFile={(file) => {
+                          if (!Array.isArray(message.content)) return;
+                          const newMessage = {
+                            ...message,
+                            content: message.content.map((c, idx) =>
+                              idx === index ? file : c
+                            ),
+                          };
+                          setMessage(newMessage);
+                        }}
+                        deleteFile={() => {
+                          if (!Array.isArray(message.content)) return;
+                          const newMessage = {
+                            ...message,
+                            content: message.content.filter(
+                              (c, idx) => idx !== index
+                            ),
+                          };
+                          setMessage(newMessage);
+                        }}
+                      />
                     )}
                   </li>
                 ))}
@@ -1822,16 +2060,16 @@ const ChatMessage = ({
                               image_url: { url: "" },
                             },
                           ])
-	                        : [
-	                            {
-	                              type: "text" as const,
-	                              text:
-	                                typeof message.content === "string"
-	                                  ? message.content
-	                                  : "",
-	                            },
-	                            {
-	                              type: "image_url" as const,
+                        : [
+                            {
+                              type: "text" as const,
+                              text:
+                                typeof message.content === "string"
+                                  ? message.content
+                                  : "",
+                            },
+                            {
+                              type: "image_url" as const,
                               image_url: { url: "" },
                             },
                           ],
@@ -1843,6 +2081,38 @@ const ChatMessage = ({
                   <Image className="w-5 h-5" />
                 </button>
               )}
+              <button
+                title="Add audio input"
+                className="p-2 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-600 flex items-center justify-center font-bold text-slate-400 dark:text-slate-600 sm:text-transparent dark:sm:text-transparent group-hover:text-slate-800 dark:group-hover:text-slate-400"
+                onClick={() => {
+                  const newMessage = {
+                    ...message,
+                    content: Array.isArray(message.content)
+                      ? message.content.concat([
+                          {
+                            type: "input_file" as const,
+                            filename: "",
+                          },
+                        ])
+                      : [
+                          {
+                            type: "text" as const,
+                            text:
+                              typeof message.content === "string"
+                                ? message.content
+                                : "",
+                          },
+                          {
+                            type: "input_file" as const,
+                            filename: "",
+                          },
+                        ],
+                  };
+                  setMessage(newMessage);
+                }}
+              >
+                <FileAudio className="w-5 h-5" />
+              </button>
             </div>
           )}
         </div>
@@ -2140,7 +2410,7 @@ const BooleanSelect = ({
         onChange(nextValue === "true");
       }}
       options={[
-        { label: "Omit", value: "" },
+        { label: "API default", value: "" },
         { label: "True", value: "true" },
         { label: "False", value: "false" },
       ]}
@@ -2381,21 +2651,21 @@ const ResponsesParameterForm = ({
             label="top_logprobs"
             value={draft.topLogprobs}
             onChange={(value) => updateDraft("topLogprobs", value)}
-            placeholder="-1 omits this field"
+            placeholder="-1 uses API default"
             step="1"
           />
           <NumberInput
             label="max_output_tokens"
             value={draft.maxOutputTokens}
             onChange={(value) => updateDraft("maxOutputTokens", value)}
-            placeholder="-1 omits this field"
+            placeholder="-1 uses API default"
             step="1"
           />
           <NumberInput
             label="max_tool_calls"
             value={draft.maxToolCalls}
             onChange={(value) => updateDraft("maxToolCalls", value)}
-            placeholder="-1 omits this field"
+            placeholder="-1 uses API default"
             step="1"
           />
           <SelectInput
@@ -2403,7 +2673,7 @@ const ResponsesParameterForm = ({
             value={draft.truncation}
             onChange={(value) => updateDraft("truncation", value)}
             options={[
-              { label: "Omit", value: "" },
+              { label: "API default", value: "" },
               { label: "auto", value: "auto" },
               { label: "disabled", value: "disabled" },
             ]}
@@ -2441,7 +2711,7 @@ const ResponsesParameterForm = ({
             value={draft.serviceTier}
             onChange={(value) => updateDraft("serviceTier", value)}
             options={[
-              { label: "Omit", value: "" },
+              { label: "API default", value: "" },
               { label: "auto", value: "auto" },
               { label: "default", value: "default" },
               { label: "flex", value: "flex" },
@@ -2475,7 +2745,7 @@ const ResponsesParameterForm = ({
             value={draft.promptCacheRetention}
             onChange={(value) => updateDraft("promptCacheRetention", value)}
             options={[
-              { label: "Omit", value: "" },
+              { label: "API default", value: "" },
               { label: "in-memory", value: "in-memory" },
               { label: "24h", value: "24h" },
             ]}
@@ -2488,7 +2758,7 @@ const ResponsesParameterForm = ({
             value={draft.reasoningEffort}
             onChange={(value) => updateDraft("reasoningEffort", value)}
             options={[
-              { label: "Omit", value: "" },
+              { label: "API default", value: "" },
               { label: "none", value: "none" },
               { label: "minimal", value: "minimal" },
               { label: "low", value: "low" },
@@ -2502,7 +2772,7 @@ const ResponsesParameterForm = ({
             value={draft.reasoningSummary}
             onChange={(value) => updateDraft("reasoningSummary", value)}
             options={[
-              { label: "Omit", value: "" },
+              { label: "API default", value: "" },
               { label: "auto", value: "auto" },
               { label: "concise", value: "concise" },
               { label: "detailed", value: "detailed" },
@@ -2513,7 +2783,7 @@ const ResponsesParameterForm = ({
             value={draft.reasoningGenerateSummary}
             onChange={(value) => updateDraft("reasoningGenerateSummary", value)}
             options={[
-              { label: "Omit", value: "" },
+              { label: "API default", value: "" },
               { label: "auto", value: "auto" },
               { label: "concise", value: "concise" },
               { label: "detailed", value: "detailed" },
@@ -2539,7 +2809,7 @@ const ResponsesParameterForm = ({
             value={draft.textVerbosity}
             onChange={(value) => updateDraft("textVerbosity", value)}
             options={[
-              { label: "Omit", value: "" },
+              { label: "API default", value: "" },
               { label: "low", value: "low" },
               { label: "medium", value: "medium" },
               { label: "high", value: "high" },

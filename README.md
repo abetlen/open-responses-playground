@@ -13,6 +13,7 @@ It supports:
 - Raw Responses tools and `tool_choice` JSON.
 - Function call display.
 - Image input content.
+- Audio file input content.
 - Custom base URLs for compatible Responses API servers.
 - Dark mode.
 - Streaming Responses API output.
