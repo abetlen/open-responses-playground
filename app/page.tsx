@@ -81,13 +81,7 @@ type AssistantContentBlock =
   | AssistantThinkingContentBlock
   | AssistantRefusalContentBlock;
 
-type ResponseFunctionTool = {
-  type: "function";
-  name: string;
-  description?: string;
-  parameters: Record<string, unknown>;
-  strict?: boolean;
-};
+type ResponseTool = Record<string, unknown> & { type: string };
 
 type ResponseFunctionToolCall = {
   type: "function_call";
@@ -98,7 +92,11 @@ type ResponseFunctionToolCall = {
   status?: string;
 };
 
-type ResponseToolChoice = "auto" | "none" | { type: "function"; name: string };
+type ResponseToolChoice =
+  | "auto"
+  | "none"
+  | "required"
+  | Record<string, unknown>;
 
 type PlaygroundAssistantMessage = {
   role: "assistant";
@@ -143,30 +141,18 @@ const getResponsesEndpoint = (baseURL: string | null) => {
 const createResponse = async (
   messages: PlaygroundMessage[],
   settings: Settings,
-  tools: ResponseFunctionTool[],
+  tools: ResponseTool[],
   toolChoice: ResponseToolChoice,
   { signal }: { signal: AbortSignal }
 ): Promise<ResponseCreateResult> => {
   const baseURL = localStorage.getItem("baseURL");
   const apiKey = localStorage.getItem("apiKey") || "";
-  const payload = pruneUndefined({
-    model: settings.model,
-    input: serializeMessagesForResponse(messages),
-    tools: tools.length > 0 ? tools : undefined,
-    tool_choice:
-      toolChoice !== "auto" && tools.length > 0 ? toolChoice : undefined,
-    temperature: settings.temperature,
-    top_p: settings.topP,
-    max_output_tokens:
-      settings.maxTokens < 0 ? undefined : settings.maxTokens,
-    stream: settings.stream,
-    text: settings.jsonMode
-      ? { format: { type: "json_object" } }
-      : undefined,
-    reasoning: settings.reasoningEffort
-      ? { effort: settings.reasoningEffort }
-      : undefined,
-  });
+  const payload = buildResponseCreatePayload(
+    messages,
+    settings,
+    tools,
+    toolChoice
+  );
 
   const response = await fetch(getResponsesEndpoint(baseURL), {
     method: "POST",
@@ -305,49 +291,354 @@ const reactMarkdownComponents = (theme: {
 
 type Settings = {
   model: string;
-  seed: number;
+  instructions: string;
+  background: boolean | null;
+  contextManagement: string;
+  conversation: string;
+  include: string[];
   temperature: number;
   topP: number;
-  frequencyPenalty: number;
-  presencePenalty: number;
-  maxTokens: number;
-  stop: string[];
-  jsonMode: boolean;
+  topLogprobs: number;
+  maxOutputTokens: number;
+  maxToolCalls: number;
+  metadata: string;
+  parallelToolCalls: boolean | null;
+  previousResponseId: string;
+  prompt: string;
+  promptCacheKey: string;
+  promptCacheRetention: string;
+  reasoningEffort: string;
+  reasoningGenerateSummary: string;
+  reasoningSummary: string;
+  safetyIdentifier: string;
+  serviceTier: string;
+  store: boolean | null;
   stream: boolean;
-  reasoningEffort: string | null;
+  streamIncludeObfuscation: boolean | null;
+  textFormat: "text" | "json_object" | "json_schema";
+  textJsonSchemaName: string;
+  textJsonSchemaDescription: string;
+  textJsonSchema: string;
+  textJsonSchemaStrict: boolean | null;
+  textVerbosity: string;
+  truncation: string;
+  user: string;
 };
 
 const INITIAL_SETTINGS: Settings = {
   model: "gpt-4.1",
-  seed: -1,
+  instructions: "",
+  background: null,
+  contextManagement: "",
+  conversation: "",
+  include: [],
   temperature: 1,
   topP: 1,
-  frequencyPenalty: 0,
-  presencePenalty: 0,
-  maxTokens: -1,
-  stop: [],
-  jsonMode: false,
+  topLogprobs: -1,
+  maxOutputTokens: -1,
+  maxToolCalls: -1,
+  metadata: "",
+  parallelToolCalls: null,
+  previousResponseId: "",
+  prompt: "",
+  promptCacheKey: "",
+  promptCacheRetention: "",
+  reasoningEffort: "",
+  reasoningGenerateSummary: "",
+  reasoningSummary: "",
+  safetyIdentifier: "",
+  serviceTier: "",
+  store: null,
   stream: true,
-  reasoningEffort: null,
+  streamIncludeObfuscation: null,
+  textFormat: "text",
+  textJsonSchemaName: "response",
+  textJsonSchemaDescription: "",
+  textJsonSchema: '{\n  "type": "object",\n  "properties": {}\n}',
+  textJsonSchemaStrict: null,
+  textVerbosity: "",
+  truncation: "",
+  user: "",
 };
 
-const INITIAL_TOOLS: ResponseFunctionTool[] = [
-  // {
-  //   type: "function",
-  //   name: "User",
-  //   description: "User record",
-  //   parameters: {
-  //     type: "object",
-  //     properties: {
-  //       name: { type: "string" },
-  //       age: { type: "number" },
-  //     },
-  //     required: ["name", "age"],
-  //   },
-  // },
-];
+const INITIAL_TOOLS: ResponseTool[] = [];
 
 const INITIAL_TOOL_CHOICE: ResponseToolChoice = "auto";
+
+const RESPONSE_INCLUDE_OPTIONS = [
+  "code_interpreter_call.outputs",
+  "computer_call_output.output.image_url",
+  "file_search_call.results",
+  "message.input_image.image_url",
+  "message.output_text.logprobs",
+  "reasoning.encrypted_content",
+  "web_search_call.action.sources",
+  "web_search_call.results",
+];
+
+const optionalString = (value: string) => {
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+};
+
+const optionalNumber = (value: number) => {
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+};
+
+const optionalBoolean = (value: boolean | null) => {
+  return value === null ? undefined : value;
+};
+
+const parseOptionalJSON = (value: string, label: string) => {
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    return undefined;
+  }
+
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    throw new Error(`${label} must be valid JSON.`);
+  }
+};
+
+const parseOptionalJSONObject = (value: string, label: string) => {
+  const parsed = parseOptionalJSON(value, label);
+  if (parsed === undefined) {
+    return undefined;
+  }
+
+  if (!isRecord(parsed) || Array.isArray(parsed)) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+
+  return parsed;
+};
+
+const parseOptionalJSONArray = (value: string, label: string) => {
+  const parsed = parseOptionalJSON(value, label);
+  if (parsed === undefined) {
+    return undefined;
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new Error(`${label} must be a JSON array.`);
+  }
+
+  return parsed;
+};
+
+const parseOptionalConversation = (value: string) => {
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    return undefined;
+  }
+
+  return trimmed.startsWith("{")
+    ? parseOptionalJSONObject(trimmed, "conversation")
+    : trimmed;
+};
+
+const buildReasoningConfig = (settings: Settings) => {
+  const reasoning = pruneUndefined({
+    effort: optionalString(settings.reasoningEffort),
+    generate_summary: optionalString(settings.reasoningGenerateSummary),
+    summary: optionalString(settings.reasoningSummary),
+  });
+
+  return Object.keys(reasoning).length > 0 ? reasoning : undefined;
+};
+
+const buildStreamOptions = (settings: Settings) => {
+  const streamOptions = pruneUndefined({
+    include_obfuscation: optionalBoolean(settings.streamIncludeObfuscation),
+  });
+
+  return Object.keys(streamOptions).length > 0 ? streamOptions : undefined;
+};
+
+const buildTextConfig = (settings: Settings) => {
+  const verbosity = optionalString(settings.textVerbosity);
+  const strict = optionalBoolean(settings.textJsonSchemaStrict);
+
+  if (settings.textFormat === "json_schema") {
+    return pruneUndefined({
+      format: pruneUndefined({
+        type: "json_schema",
+        name: optionalString(settings.textJsonSchemaName) ?? "response",
+        description: optionalString(settings.textJsonSchemaDescription),
+        schema:
+          parseOptionalJSONObject(settings.textJsonSchema, "text JSON schema") ??
+          {},
+        strict,
+      }),
+      verbosity,
+    });
+  }
+
+  if (settings.textFormat === "json_object") {
+    return pruneUndefined({
+      format: { type: "json_object" },
+      verbosity,
+    });
+  }
+
+  if (verbosity) {
+    return pruneUndefined({
+      format: { type: "text" },
+      verbosity,
+    });
+  }
+
+  return undefined;
+};
+
+const buildResponseCreatePayload = (
+  messages: PlaygroundMessage[],
+  settings: Settings,
+  tools: ResponseTool[],
+  toolChoice: ResponseToolChoice
+) => {
+  return pruneUndefined({
+    background: optionalBoolean(settings.background),
+    context_management: parseOptionalJSONArray(
+      settings.contextManagement,
+      "context_management"
+    ),
+    conversation: parseOptionalConversation(settings.conversation),
+    include: settings.include.length > 0 ? settings.include : undefined,
+    input: serializeMessagesForResponse(messages),
+    instructions: optionalString(settings.instructions),
+    max_output_tokens: optionalNumber(settings.maxOutputTokens),
+    max_tool_calls: optionalNumber(settings.maxToolCalls),
+    metadata: parseOptionalJSONObject(settings.metadata, "metadata"),
+    model: settings.model,
+    parallel_tool_calls: optionalBoolean(settings.parallelToolCalls),
+    previous_response_id: optionalString(settings.previousResponseId),
+    prompt: parseOptionalJSONObject(settings.prompt, "prompt"),
+    prompt_cache_key: optionalString(settings.promptCacheKey),
+    prompt_cache_retention: optionalString(settings.promptCacheRetention),
+    reasoning: buildReasoningConfig(settings),
+    safety_identifier: optionalString(settings.safetyIdentifier),
+    service_tier: optionalString(settings.serviceTier),
+    store: optionalBoolean(settings.store),
+    stream: settings.stream,
+    stream_options: settings.stream ? buildStreamOptions(settings) : undefined,
+    temperature: Number.isFinite(settings.temperature)
+      ? settings.temperature
+      : undefined,
+    text: buildTextConfig(settings),
+    tool_choice: toolChoice === "auto" ? undefined : toolChoice,
+    tools: tools.length > 0 ? tools : undefined,
+    top_logprobs: optionalNumber(settings.topLogprobs),
+    top_p: Number.isFinite(settings.topP) ? settings.topP : undefined,
+    truncation: optionalString(settings.truncation),
+    user: optionalString(settings.user),
+  });
+};
+
+const normalizeBooleanOrNull = (value: unknown) => {
+  return typeof value === "boolean" ? value : null;
+};
+
+const normalizeNumber = (value: unknown, fallback: number) => {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+};
+
+const normalizeString = (value: unknown, fallback = "") => {
+  return typeof value === "string" ? value : fallback;
+};
+
+const normalizeStringArray = (value: unknown) => {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string")
+    : [];
+};
+
+const normalizeTextFormat = (value: unknown): Settings["textFormat"] => {
+  return value === "json_object" || value === "json_schema" || value === "text"
+    ? value
+    : "text";
+};
+
+const normalizeSettings = (value: unknown): Settings => {
+  if (!isRecord(value)) {
+    return INITIAL_SETTINGS;
+  }
+
+  return {
+    model: normalizeString(value.model, INITIAL_SETTINGS.model),
+    instructions: normalizeString(value.instructions),
+    background: normalizeBooleanOrNull(value.background),
+    contextManagement: normalizeString(value.contextManagement),
+    conversation: normalizeString(value.conversation),
+    include: normalizeStringArray(value.include),
+    temperature: normalizeNumber(value.temperature, INITIAL_SETTINGS.temperature),
+    topP: normalizeNumber(value.topP, INITIAL_SETTINGS.topP),
+    topLogprobs: normalizeNumber(value.topLogprobs, INITIAL_SETTINGS.topLogprobs),
+    maxOutputTokens: normalizeNumber(
+      value.maxOutputTokens,
+      INITIAL_SETTINGS.maxOutputTokens
+    ),
+    maxToolCalls: normalizeNumber(
+      value.maxToolCalls,
+      INITIAL_SETTINGS.maxToolCalls
+    ),
+    metadata: normalizeString(value.metadata),
+    parallelToolCalls: normalizeBooleanOrNull(value.parallelToolCalls),
+    previousResponseId: normalizeString(value.previousResponseId),
+    prompt: normalizeString(value.prompt),
+    promptCacheKey: normalizeString(value.promptCacheKey),
+    promptCacheRetention: normalizeString(value.promptCacheRetention),
+    reasoningEffort: normalizeString(value.reasoningEffort),
+    reasoningGenerateSummary: normalizeString(value.reasoningGenerateSummary),
+    reasoningSummary: normalizeString(value.reasoningSummary),
+    safetyIdentifier: normalizeString(value.safetyIdentifier),
+    serviceTier: normalizeString(value.serviceTier),
+    store: normalizeBooleanOrNull(value.store),
+    stream: typeof value.stream === "boolean" ? value.stream : true,
+    streamIncludeObfuscation: normalizeBooleanOrNull(
+      value.streamIncludeObfuscation
+    ),
+    textFormat: normalizeTextFormat(value.textFormat),
+    textJsonSchemaName: normalizeString(
+      value.textJsonSchemaName,
+      INITIAL_SETTINGS.textJsonSchemaName
+    ),
+    textJsonSchemaDescription: normalizeString(value.textJsonSchemaDescription),
+    textJsonSchema: normalizeString(
+      value.textJsonSchema,
+      INITIAL_SETTINGS.textJsonSchema
+    ),
+    textJsonSchemaStrict: normalizeBooleanOrNull(value.textJsonSchemaStrict),
+    textVerbosity: normalizeString(value.textVerbosity),
+    truncation: normalizeString(value.truncation),
+    user: normalizeString(value.user),
+  };
+};
+
+const normalizeResponseTools = (value: unknown): ResponseTool[] => {
+  if (!Array.isArray(value)) {
+    return INITIAL_TOOLS;
+  }
+
+  return value.filter(
+    (tool): tool is ResponseTool =>
+      isRecord(tool) && !Array.isArray(tool) && typeof tool.type === "string"
+  );
+};
+
+const normalizeResponseToolChoice = (value: unknown): ResponseToolChoice => {
+  if (value === "auto" || value === "none" || value === "required") {
+    return value;
+  }
+
+  if (isRecord(value) && !Array.isArray(value)) {
+    return value;
+  }
+
+  return INITIAL_TOOL_CHOICE;
+};
 
 const INITIAL_MESSAGES: PlaygroundMessage[] = [
   { role: "system", content: "You are a helpful assistant" },
@@ -1681,73 +1972,312 @@ const SettingsDialog = ({
   );
 };
 
-const SamplingSettings = ({
+const FIELD_CLASS =
+  "w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900";
+
+const CHECKBOX_CLASS =
+  "p-1 sm:p-2 focus:ring-emerald-600 text-emerald-600 rounded-lg border border-slate-200 dark:border-slate-700 dark:bg-slate-700 dark:checked:bg-emerald-600";
+
+const CODEMIRROR_BASIC_SETUP = {
+  lineNumbers: false,
+  foldGutter: false,
+  highlightActiveLine: false,
+  highlightSelectionMatches: false,
+};
+
+const ParameterSection = ({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactNode;
+}) => {
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="text-slate-800 dark:text-slate-400 text-sm font-bold uppercase tracking-wide">
+        {title}
+      </h2>
+      {children}
+    </section>
+  );
+};
+
+const TextInput = ({
+  label,
+  value,
+  onChange,
+  placeholder,
+  type = "text",
+  inputRef,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  type?: string;
+  inputRef?: React.Ref<HTMLInputElement>;
+}) => {
+  const id = useId();
+
+  return (
+    <div className="w-full flex flex-col gap-2">
+      <label
+        htmlFor={id}
+        className="text-slate-800 dark:text-slate-400 text-sm font-bold"
+      >
+        {label}
+      </label>
+      <input
+        id={id}
+        ref={inputRef}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        type={type}
+        className={FIELD_CLASS}
+        placeholder={placeholder}
+      />
+    </div>
+  );
+};
+
+const NumberInput = ({
+  label,
+  value,
+  onChange,
+  placeholder,
+  step = "any",
+}: {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+  placeholder?: string;
+  step?: string;
+}) => {
+  const id = useId();
+
+  return (
+    <div className="w-full flex flex-col gap-2">
+      <label
+        htmlFor={id}
+        className="text-slate-800 dark:text-slate-400 text-sm font-bold"
+      >
+        {label}
+      </label>
+      <input
+        id={id}
+        value={Number.isFinite(value) ? value : ""}
+        onChange={(e) =>
+          onChange(e.target.value === "" ? NaN : Number(e.target.value))
+        }
+        type="number"
+        step={step}
+        className={FIELD_CLASS}
+        placeholder={placeholder}
+      />
+    </div>
+  );
+};
+
+const SelectInput = ({
+  label,
+  value,
+  onChange,
+  options,
+  selectRef,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: { label: string; value: string }[];
+  selectRef?: React.Ref<HTMLSelectElement>;
+}) => {
+  const id = useId();
+
+  return (
+    <div className="w-full flex flex-col gap-2">
+      <label
+        htmlFor={id}
+        className="text-slate-800 dark:text-slate-400 text-sm font-bold"
+      >
+        {label}
+      </label>
+      <select
+        id={id}
+        ref={selectRef}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className={FIELD_CLASS}
+      >
+        {options.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+};
+
+const BooleanSelect = ({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: boolean | null;
+  onChange: (value: boolean | null) => void;
+}) => {
+  return (
+    <SelectInput
+      label={label}
+      value={value === null ? "" : value ? "true" : "false"}
+      onChange={(nextValue) => {
+        if (nextValue === "") {
+          onChange(null);
+          return;
+        }
+
+        onChange(nextValue === "true");
+      }}
+      options={[
+        { label: "Omit", value: "" },
+        { label: "True", value: "true" },
+        { label: "False", value: "false" },
+      ]}
+    />
+  );
+};
+
+const CheckboxInput = ({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) => {
+  const id = useId();
+
+  return (
+    <div className="w-full flex flex-col gap-2">
+      <label
+        htmlFor={id}
+        className="text-slate-800 dark:text-slate-400 text-sm font-bold"
+      >
+        {label}
+      </label>
+      <div className="flex items-center gap-2">
+        <input
+          id={id}
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          type="checkbox"
+          className={CHECKBOX_CLASS}
+        />
+        <label htmlFor={id} className="text-sm">
+          Enabled
+        </label>
+      </div>
+    </div>
+  );
+};
+
+const TextareaInput = ({
+  label,
+  value,
+  onChange,
+  placeholder,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+}) => {
+  const id = useId();
+
+  return (
+    <div className="w-full flex flex-col gap-2">
+      <label
+        htmlFor={id}
+        className="text-slate-800 dark:text-slate-400 text-sm font-bold"
+      >
+        {label}
+      </label>
+      <ResizeableTextarea
+        id={id}
+        value={value}
+        onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
+          onChange(e.target.value)
+        }
+        className={`${FIELD_CLASS} resize-none`}
+        placeholder={placeholder}
+      />
+    </div>
+  );
+};
+
+const JsonInput = ({
+  label,
+  value,
+  onChange,
+  placeholder,
+  theme,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  theme?: string;
+}) => {
+  return (
+    <div className="w-full flex flex-col gap-2">
+      <label className="text-slate-800 dark:text-slate-400 text-sm font-bold">
+        {label}
+      </label>
+      <code className="whitespace-pre-wrap w-full rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700">
+        <CodeMirror
+          basicSetup={CODEMIRROR_BASIC_SETUP}
+          className="rounded-lg p-0 bg-white dark:bg-slate-900 text-base"
+          extensions={[json()]}
+          value={value}
+          placeholder={placeholder}
+          theme={theme === "dark" ? "dark" : "light"}
+          onChange={onChange}
+        />
+      </code>
+    </div>
+  );
+};
+
+const ResponsesParameterForm = ({
   settings,
   setSettings,
+  onSave,
+  modelRef,
 }: {
   settings: Settings;
   setSettings: (settings: Settings) => void;
+  onSave?: () => void;
+  modelRef?: React.Ref<HTMLInputElement>;
 }) => {
-  const [model, setModel] = useState(settings.model);
-  const modelId = useId();
-  const [seed, setSeed] = useState(settings.seed);
-  const seedId = useId();
-  const [temperature, setTemperature] = useState(settings.temperature);
-  const temperatureId = useId();
-  const [maxTokens, setMaxTokens] = useState(settings.maxTokens);
-  const maxTokensId = useId();
-  const [topP, setTopP] = useState(settings.topP);
-  const topPId = useId();
-  const [presencePenalty, setPresencePenalty] = useState(
-    settings.presencePenalty
-  );
-  const presencePenaltyId = useId();
-  const [frequencyPenalty, setFrequencyPenalty] = useState(
-    settings.frequencyPenalty
-  );
-  const frequencyPenaltyId = useId();
-  const [jsonMode, setJsonMode] = useState(settings.jsonMode);
-  const jsonModeId = useId();
-  const [stopSequence, setStopSequence] = useState<string>("");
-  const stopSequenceId = useId();
-  const [stop, setStop] = useState<string[]>(settings.stop);
-  const stopId = useId();
-  const [stream, setStream] = useState(settings.stream);
-  const streamId = useId();
-  const [reasoningEffort, setReasoningEffort] = useState(settings.reasoningEffort);
-  const reasoningEffortId = useId();
-
-  const saveSettingsButtonRef = useRef<HTMLButtonElement | null>(null);
-
-  const save = () => {
-    const newSettings = {
-      model,
-      seed,
-      temperature,
-      maxTokens,
-      topP,
-      presencePenalty,
-      frequencyPenalty,
-      jsonMode,
-      stop,
-      stream,
-      reasoningEffort,
-    };
-    setSettings(newSettings);
+  const [draft, setDraft] = useState(settings);
+  const { theme } = useTheme();
+  const dirty = JSON.stringify(draft) !== JSON.stringify(settings);
+  const updateDraft = <K extends keyof Settings>(
+    key: K,
+    value: Settings[K]
+  ) => {
+    setDraft((current) => ({ ...current, [key]: value }));
   };
 
-  const reset = () => {
-    setModel(settings.model);
-    setSeed(settings.seed);
-    setTemperature(settings.temperature);
-    setMaxTokens(settings.maxTokens);
-    setTopP(settings.topP);
-    setPresencePenalty(settings.presencePenalty);
-    setFrequencyPenalty(settings.frequencyPenalty);
-    setJsonMode(settings.jsonMode);
-    setStop(settings.stop);
-    setStream(settings.stream);
-    setReasoningEffort(settings.reasoningEffort);
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  const save = () => {
+    setSettings(normalizeSettings(draft));
+    onSave?.();
   };
 
   return (
@@ -1757,305 +2287,334 @@ const SamplingSettings = ({
           <div className="font-bold text-lg">Parameters</div>
         </div>
         <p className="text-slate-500 dark:text-slate-400">
-          Configure parameters for Responses API requests.
+          Configure Responses API create parameters.
         </p>
       </div>
-      <div className="flex flex-col gap-4 py-4 overflow-y-auto px-2 -mx-2">
-        {/* model */}
-        <div className="w-full">
-          <label
-            htmlFor={modelId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Model
-          </label>
-          <input
-            id={modelId}
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            type="text"
-            className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-            placeholder="Model name"
+      <div className="flex flex-col gap-6 py-4 overflow-y-auto px-2 -mx-2">
+        <ParameterSection title="Core">
+          <TextInput
+            label="model"
+            value={draft.model}
+            onChange={(value) => updateDraft("model", value)}
+            placeholder="gpt-4.1"
+            inputRef={modelRef}
           />
-        </div>
-        {/* seed */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            htmlFor={seedId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Seed
-          </label>
-          <input
-            id={seedId}
-            value={seed}
-            onChange={(e) => setSeed(parseInt(e.target.value))}
-            type="number"
-            className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-            placeholder="Seed value. Enter -1 for random."
+          <TextareaInput
+            label="instructions"
+            value={draft.instructions}
+            onChange={(value) => updateDraft("instructions", value)}
+            placeholder="Developer instructions for the response."
           />
-        </div>
-        {/* temperature */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            htmlFor={temperatureId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Temperature
-          </label>
-          <input
-            id={temperatureId}
-            value={temperature}
-            onChange={(e) => setTemperature(parseFloat(e.target.value))}
-            type="number"
-            className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-            placeholder="Sampling temperature. Enter 0 for deterministic decoding."
+          <TextInput
+            label="conversation"
+            value={draft.conversation}
+            onChange={(value) => updateDraft("conversation", value)}
+            placeholder="conv_... or { &quot;id&quot;: &quot;conv_...&quot; }"
           />
-        </div>
-        {/* Top P */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            htmlFor={topPId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Top P
-          </label>
-          <input
-            id={topPId}
-            value={topP}
-            onChange={(e) => setTopP(parseFloat(e.target.value))}
-            type="number"
-            className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-            placeholder="Enter the top p for the OpenAI API"
+          <TextInput
+            label="previous_response_id"
+            value={draft.previousResponseId}
+            onChange={(value) => updateDraft("previousResponseId", value)}
+            placeholder="resp_..."
           />
-        </div>
-        {/* Frequency Penalty */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            htmlFor={frequencyPenaltyId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Frequency Penalty
-          </label>
-          <input
-            id={frequencyPenaltyId}
-            value={frequencyPenalty}
-            onChange={(e) => setFrequencyPenalty(parseFloat(e.target.value))}
-            type="number"
-            className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-            placeholder="Enter the frequency penalty for the OpenAI API"
+          <JsonInput
+            label="prompt"
+            value={draft.prompt}
+            onChange={(value) => updateDraft("prompt", value)}
+            placeholder='{ "id": "pmpt_...", "variables": {} }'
+            theme={theme}
           />
-        </div>
-        {/* Presence Penalty */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            htmlFor={presencePenaltyId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Presence Penalty
-          </label>
-          <input
-            id={presencePenaltyId}
-            value={presencePenalty}
-            onChange={(e) => setPresencePenalty(parseFloat(e.target.value))}
-            type="number"
-            className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-            placeholder="Enter the presence penalty for the OpenAI API"
+          <JsonInput
+            label="metadata"
+            value={draft.metadata}
+            onChange={(value) => updateDraft("metadata", value)}
+            placeholder='{ "key": "value" }'
+            theme={theme}
           />
-        </div>
-        {/* max tokens */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            htmlFor={maxTokensId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Max Tokens
-          </label>
-          <input
-            id={maxTokensId}
-            value={maxTokens}
-            onChange={(e) => setMaxTokens(parseInt(e.target.value))}
-            type="number"
-            className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-            placeholder="Maximum number of tokens to generate. Enter -1 for no limit."
-          />
-        </div>
-        {/* stop */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            // htmlFor={stopId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Stop Sequences
-          </label>
-          <div className="flex">
-            <form
-              // id={stopId}
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (stopSequence === "") {
-                  return;
-                }
-                // check if stopSequence already in stop
-                if (stop.includes(stopSequence)) {
-                  return;
-                }
-                setStop([...stop, stopSequence]);
-                setStopSequence("");
-              }}
-              className="flex w-full gap-2"
-            >
-              <input
-                value={stopSequence}
-                onChange={(e) => setStopSequence(e.target.value)}
-                type="text"
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                placeholder="Stop sequence used to stop generation."
-              />
-              <button
-                type="submit"
-                disabled={stopSequence === ""}
-                className="p-1 sm:p-2 focus:outline-none focus:ring-none rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 disabled:bg-slate-100 dark:bg-slate-700 dark:hover:bg-slate-600 dark:text-slate-400"
-              >
-                <Plus className="w-5 h-5" />
-              </button>
-            </form>
-          </div>
-          <div className="flex flex-wrap gap-1">
-            {stop.map((stopSequence, index) => (
-              <div
-                key={index}
-                className="text-slate-800 bg-slate-200 rounded-lg text-sm dark:text-slate-400 dark:bg-slate-700"
-              >
-                <button
-                  onClick={() => {
-                    if (stop) {
-                      setStop(stop.filter((_, i) => i !== index));
-                    }
-                  }}
-                  className="p-1 sm:p-2 focus:ring-none rounded-lg border border-none focus:border-none flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-400"
+        </ParameterSection>
+
+        <ParameterSection title="Include">
+          <div className="flex flex-col gap-2">
+            {RESPONSE_INCLUDE_OPTIONS.map((option) => {
+              const id = `include-${option}`;
+              return (
+                <label
+                  key={option}
+                  htmlFor={id}
+                  className="flex items-start gap-2 text-sm break-all"
                 >
-                  {stopSequence}
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            ))}
+                  <input
+                    id={id}
+                    type="checkbox"
+                    className={`${CHECKBOX_CLASS} mt-0.5`}
+                    checked={draft.include.includes(option)}
+                    onChange={(e) => {
+                      updateDraft(
+                        "include",
+                        e.target.checked
+                          ? [...draft.include, option]
+                          : draft.include.filter((entry) => entry !== option)
+                      );
+                    }}
+                  />
+                  <span>{option}</span>
+                </label>
+              );
+            })}
           </div>
-        </div>
-        {/* JSON Mode */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            htmlFor={jsonModeId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            JSON Mode
-          </label>
-          <div className="flex items-center gap-2">
-            <input
-              id={jsonModeId}
-              checked={jsonMode}
-              onChange={(e) => setJsonMode(e.target.checked)}
-              type="checkbox"
-              className="p-1 sm:p-2 focus:ring-emerald-600 text-emerald-600 rounded-lg border border-slate-200 dark:border-slate-700 dark:bg-slate-700 dark:checked:bg-emerald-600"
-              placeholder="Enter the model for the OpenAI API"
-            />
-            <label htmlFor={jsonModeId} className="text-sm">
-              Enabled
-            </label>
-          </div>
-        </div>
-        {/* Stream */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            htmlFor={streamId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Stream
-          </label>
-          <div className="flex items-center gap-2">
-            <input
-              id={streamId}
-              checked={stream}
-              onChange={(e) => setStream(e.target.checked)}
-              type="checkbox"
-              className="p-1 sm:p-2 focus:ring-emerald-600 text-emerald-600 rounded-lg border border-slate-200 dark:border-slate-700 dark:bg-slate-700 dark:checked:bg-emerald-600"
-            />
-            <label htmlFor={streamId} className="text-sm">
-              Enabled
-            </label>
-          </div>
-        </div>
-        {/* Reasoning Effort */}
-        <div className="w-full flex flex-col gap-2">
-          <label
-            htmlFor={reasoningEffortId}
-            className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-          >
-            Reasoning Effort
-          </label>
-          <input
-            id={reasoningEffortId}
-            type="text"
-            value={reasoningEffort ?? ""}
-            onChange={(e) => setReasoningEffort(e.target.value || null)}
-            className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-            placeholder="e.g. low, medium, high"
+        </ParameterSection>
+
+        <ParameterSection title="Generation">
+          <NumberInput
+            label="temperature"
+            value={draft.temperature}
+            onChange={(value) => updateDraft("temperature", value)}
+            placeholder="1"
           />
-        </div>
+          <NumberInput
+            label="top_p"
+            value={draft.topP}
+            onChange={(value) => updateDraft("topP", value)}
+            placeholder="1"
+          />
+          <NumberInput
+            label="top_logprobs"
+            value={draft.topLogprobs}
+            onChange={(value) => updateDraft("topLogprobs", value)}
+            placeholder="-1 omits this field"
+            step="1"
+          />
+          <NumberInput
+            label="max_output_tokens"
+            value={draft.maxOutputTokens}
+            onChange={(value) => updateDraft("maxOutputTokens", value)}
+            placeholder="-1 omits this field"
+            step="1"
+          />
+          <NumberInput
+            label="max_tool_calls"
+            value={draft.maxToolCalls}
+            onChange={(value) => updateDraft("maxToolCalls", value)}
+            placeholder="-1 omits this field"
+            step="1"
+          />
+          <SelectInput
+            label="truncation"
+            value={draft.truncation}
+            onChange={(value) => updateDraft("truncation", value)}
+            options={[
+              { label: "Omit", value: "" },
+              { label: "auto", value: "auto" },
+              { label: "disabled", value: "disabled" },
+            ]}
+          />
+        </ParameterSection>
+
+        <ParameterSection title="Execution">
+          <CheckboxInput
+            label="stream"
+            checked={draft.stream}
+            onChange={(value) => updateDraft("stream", value)}
+          />
+          <BooleanSelect
+            label="background"
+            value={draft.background}
+            onChange={(value) => updateDraft("background", value)}
+          />
+          <BooleanSelect
+            label="store"
+            value={draft.store}
+            onChange={(value) => updateDraft("store", value)}
+          />
+          <BooleanSelect
+            label="parallel_tool_calls"
+            value={draft.parallelToolCalls}
+            onChange={(value) => updateDraft("parallelToolCalls", value)}
+          />
+          <BooleanSelect
+            label="stream_options.include_obfuscation"
+            value={draft.streamIncludeObfuscation}
+            onChange={(value) => updateDraft("streamIncludeObfuscation", value)}
+          />
+          <SelectInput
+            label="service_tier"
+            value={draft.serviceTier}
+            onChange={(value) => updateDraft("serviceTier", value)}
+            options={[
+              { label: "Omit", value: "" },
+              { label: "auto", value: "auto" },
+              { label: "default", value: "default" },
+              { label: "flex", value: "flex" },
+              { label: "scale", value: "scale" },
+              { label: "priority", value: "priority" },
+            ]}
+          />
+          <TextInput
+            label="safety_identifier"
+            value={draft.safetyIdentifier}
+            onChange={(value) => updateDraft("safetyIdentifier", value)}
+            placeholder="End-user safety identifier"
+          />
+          <TextInput
+            label="user"
+            value={draft.user}
+            onChange={(value) => updateDraft("user", value)}
+            placeholder="Deprecated"
+          />
+        </ParameterSection>
+
+        <ParameterSection title="Prompt Cache">
+          <TextInput
+            label="prompt_cache_key"
+            value={draft.promptCacheKey}
+            onChange={(value) => updateDraft("promptCacheKey", value)}
+            placeholder="Stable cache key"
+          />
+          <SelectInput
+            label="prompt_cache_retention"
+            value={draft.promptCacheRetention}
+            onChange={(value) => updateDraft("promptCacheRetention", value)}
+            options={[
+              { label: "Omit", value: "" },
+              { label: "in-memory", value: "in-memory" },
+              { label: "24h", value: "24h" },
+            ]}
+          />
+        </ParameterSection>
+
+        <ParameterSection title="Reasoning">
+          <SelectInput
+            label="reasoning.effort"
+            value={draft.reasoningEffort}
+            onChange={(value) => updateDraft("reasoningEffort", value)}
+            options={[
+              { label: "Omit", value: "" },
+              { label: "none", value: "none" },
+              { label: "minimal", value: "minimal" },
+              { label: "low", value: "low" },
+              { label: "medium", value: "medium" },
+              { label: "high", value: "high" },
+              { label: "xhigh", value: "xhigh" },
+            ]}
+          />
+          <SelectInput
+            label="reasoning.summary"
+            value={draft.reasoningSummary}
+            onChange={(value) => updateDraft("reasoningSummary", value)}
+            options={[
+              { label: "Omit", value: "" },
+              { label: "auto", value: "auto" },
+              { label: "concise", value: "concise" },
+              { label: "detailed", value: "detailed" },
+            ]}
+          />
+          <SelectInput
+            label="reasoning.generate_summary"
+            value={draft.reasoningGenerateSummary}
+            onChange={(value) => updateDraft("reasoningGenerateSummary", value)}
+            options={[
+              { label: "Omit", value: "" },
+              { label: "auto", value: "auto" },
+              { label: "concise", value: "concise" },
+              { label: "detailed", value: "detailed" },
+            ]}
+          />
+        </ParameterSection>
+
+        <ParameterSection title="Text">
+          <SelectInput
+            label="text.format.type"
+            value={draft.textFormat}
+            onChange={(value) =>
+              updateDraft("textFormat", value as Settings["textFormat"])
+            }
+            options={[
+              { label: "text", value: "text" },
+              { label: "json_object", value: "json_object" },
+              { label: "json_schema", value: "json_schema" },
+            ]}
+          />
+          <SelectInput
+            label="text.verbosity"
+            value={draft.textVerbosity}
+            onChange={(value) => updateDraft("textVerbosity", value)}
+            options={[
+              { label: "Omit", value: "" },
+              { label: "low", value: "low" },
+              { label: "medium", value: "medium" },
+              { label: "high", value: "high" },
+            ]}
+          />
+          {draft.textFormat === "json_schema" && (
+            <>
+              <TextInput
+                label="text.format.name"
+                value={draft.textJsonSchemaName}
+                onChange={(value) => updateDraft("textJsonSchemaName", value)}
+                placeholder="response"
+              />
+              <TextareaInput
+                label="text.format.description"
+                value={draft.textJsonSchemaDescription}
+                onChange={(value) =>
+                  updateDraft("textJsonSchemaDescription", value)
+                }
+                placeholder="Schema description"
+              />
+              <BooleanSelect
+                label="text.format.strict"
+                value={draft.textJsonSchemaStrict}
+                onChange={(value) => updateDraft("textJsonSchemaStrict", value)}
+              />
+              <JsonInput
+                label="text.format.schema"
+                value={draft.textJsonSchema}
+                onChange={(value) => updateDraft("textJsonSchema", value)}
+                placeholder='{ "type": "object", "properties": {} }'
+                theme={theme}
+              />
+            </>
+          )}
+        </ParameterSection>
+
+        <ParameterSection title="Context Management">
+          <JsonInput
+            label="context_management"
+            value={draft.contextManagement}
+            onChange={(value) => updateDraft("contextManagement", value)}
+            placeholder='[{ "type": "compaction", "compact_threshold": 1000 }]'
+            theme={theme}
+          />
+        </ParameterSection>
       </div>
       <div className="flex gap-2">
         <button
           className="p-2 px-4 w-full sm:w-auto rounded-lg disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-800 dark:disabled:text-slate-400 bg-emerald-600 dark:bg-emerald-500 text-white font-bold hover:bg-emerald-700 dark:hover:bg-emerald-400 focus:outline-none"
-          onClick={() => {
-            save();
-          }}
-          ref={saveSettingsButtonRef}
-          disabled={
-            model === settings.model &&
-            seed === settings.seed &&
-            temperature === settings.temperature &&
-            maxTokens === settings.maxTokens &&
-            topP === settings.topP &&
-            presencePenalty === settings.presencePenalty &&
-            frequencyPenalty === settings.frequencyPenalty &&
-            jsonMode === settings.jsonMode &&
-            stop.length === settings.stop.length &&
-            stop.every(
-              (stopSequence, index) => stopSequence === settings.stop[index]
-            ) &&
-            stream === settings.stream &&
-            reasoningEffort === settings.reasoningEffort
-          }
+          onClick={save}
+          disabled={!dirty}
         >
           Save
         </button>
         <button
           className="p-2 px-4 w-full sm:w-auto rounded-lg disabled:bg-slate-100 dark:disabled:bg-slate-500 disabled:text-slate-400 dark:disabled:text-slate-800 bg-slate-200 text-slate-800 font-bold hover:bg-slate-300 focus:outline-none"
-          onClick={() => {
-            reset();
-          }}
-          disabled={
-            model === settings.model &&
-            seed === settings.seed &&
-            temperature === settings.temperature &&
-            maxTokens === settings.maxTokens &&
-            topP === settings.topP &&
-            presencePenalty === settings.presencePenalty &&
-            frequencyPenalty === settings.frequencyPenalty &&
-            jsonMode === settings.jsonMode &&
-            stop.length === settings.stop.length &&
-            stop.every(
-              (stopSequence, index) => stopSequence === settings.stop[index]
-            ) &&
-            stream === settings.stream &&
-            reasoningEffort === settings.reasoningEffort
-          }
+          onClick={() => setDraft(settings)}
+          disabled={!dirty}
         >
           Reset
         </button>
       </div>
     </div>
   );
+};
+
+const SamplingSettings = ({
+  settings,
+  setSettings,
+}: {
+  settings: Settings;
+  setSettings: (settings: Settings) => void;
+}) => {
+  return <ResponsesParameterForm settings={settings} setSettings={setSettings} />;
 };
 
 const SamplingSettingsDialog = ({
@@ -2069,54 +2628,7 @@ const SamplingSettingsDialog = ({
   settingsOpen: boolean;
   setSettingsOpen: (settingsOpen: boolean) => void;
 }) => {
-  const [model, setModel] = useState(settings.model);
-  const modelId = useId();
   const modelRef = useRef<HTMLInputElement | null>(null);
-  const [seed, setSeed] = useState(settings.seed);
-  const seedId = useId();
-  const [temperature, setTemperature] = useState(settings.temperature);
-  const temperatureId = useId();
-  const [maxTokens, setMaxTokens] = useState(settings.maxTokens);
-  const maxTokensId = useId();
-  const [topP, setTopP] = useState(settings.topP);
-  const topPId = useId();
-  const [presencePenalty, setPresencePenalty] = useState(
-    settings.presencePenalty
-  );
-  const presencePenaltyId = useId();
-  const [frequencyPenalty, setFrequencyPenalty] = useState(
-    settings.frequencyPenalty
-  );
-  const frequencyPenaltyId = useId();
-  const [jsonMode, setJsonMode] = useState(settings.jsonMode);
-  const jsonModeId = useId();
-  const [stopSequence, setStopSequence] = useState<string>("");
-  const stopSequenceId = useId();
-  const [stop, setStop] = useState<string[]>(settings.stop);
-  const stopId = useId();
-  const [stream, setStream] = useState(settings.stream);
-  const streamId = useId();
-  const [reasoningEffort, setReasoningEffort] = useState(settings.reasoningEffort);
-  const reasoningEffortId = useId();
-
-  const saveSettingsButtonRef = useRef<HTMLButtonElement | null>(null);
-
-  const save = () => {
-    const newSettings = {
-      model,
-      seed,
-      temperature,
-      maxTokens,
-      topP,
-      presencePenalty,
-      frequencyPenalty,
-      jsonMode,
-      stop,
-      stream,
-      reasoningEffort,
-    };
-    setSettings(newSettings);
-  };
 
   return (
     <Dialog
@@ -2127,8 +2639,8 @@ const SamplingSettingsDialog = ({
     >
       <div className="fixed inset-0 bg-black/30" aria-hidden="true" />
       <div className="fixed inset-0 flex w-screen items-start sm:items-center justify-center p-0 sm:p-4 max-h-dvh">
-        <Dialog.Panel className="shadow-xl rounded-b-lg sm:rounded-lg border max-w-none sm:max-w-xl w-full bg-white dark:bg-slate-900 p-4 gap-2 flex flex-col max-h-dvh">
-          <div>
+        <Dialog.Panel className="shadow-xl rounded-b-lg sm:rounded-lg border max-w-none sm:max-w-xl w-full bg-white dark:bg-slate-900 p-0 gap-2 flex flex-col max-h-dvh">
+          <div className="p-4 pb-0">
             <div className="flex justify-between">
               <Dialog.Title className="font-bold text-lg">
                 Parameters
@@ -2141,270 +2653,291 @@ const SamplingSettingsDialog = ({
               </button>
             </div>
             <Dialog.Description className="text-slate-500 dark:text-slate-400">
-              Configure parameters for Responses API requests.
+              Configure Responses API create parameters.
             </Dialog.Description>
           </div>
-          <div className="flex flex-col gap-4 py-4 overflow-y-auto px-2 -mx-2">
-            {/* model */}
-            <div className="w-ful">
-              <label
-                htmlFor={modelId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Model
-              </label>
-              <input
-                id={modelId}
-                value={model}
-                ref={modelRef}
-                onChange={(e) => setModel(e.target.value)}
-                type="text"
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                placeholder="Model name"
-              />
-            </div>
-            {/* seed */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                htmlFor={seedId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Seed
-              </label>
-              <input
-                id={seedId}
-                value={seed}
-                onChange={(e) => setSeed(parseInt(e.target.value))}
-                type="number"
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-7000 dark:bg-slate-900"
-                placeholder="Seed value. Enter -1 for random."
-              />
-            </div>
-            {/* temperature */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                htmlFor={temperatureId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Temperature
-              </label>
-              <input
-                id={temperatureId}
-                value={temperature}
-                onChange={(e) => setTemperature(parseFloat(e.target.value))}
-                type="number"
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                placeholder="Sampling temperature. Enter 0 for deterministic decoding."
-              />
-            </div>
-            {/* Top P */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                htmlFor={topPId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Top P
-              </label>
-              <input
-                id={topPId}
-                value={topP}
-                onChange={(e) => setTopP(parseFloat(e.target.value))}
-                type="number"
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                placeholder="Enter the top p for the OpenAI API"
-              />
-            </div>
-            {/* Frequency Penalty */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                htmlFor={frequencyPenaltyId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Frequency Penalty
-              </label>
-              <input
-                id={frequencyPenaltyId}
-                value={frequencyPenalty}
-                onChange={(e) =>
-                  setFrequencyPenalty(parseFloat(e.target.value))
-                }
-                type="number"
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                placeholder="Enter the frequency penalty for the OpenAI API"
-              />
-            </div>
-            {/* Presence Penalty */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                htmlFor={presencePenaltyId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Presence Penalty
-              </label>
-              <input
-                id={presencePenaltyId}
-                value={presencePenalty}
-                onChange={(e) => setPresencePenalty(parseFloat(e.target.value))}
-                type="number"
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                placeholder="Enter the presence penalty for the OpenAI API"
-              />
-            </div>
-            {/* max tokens */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                htmlFor={maxTokensId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Max Tokens
-              </label>
-              <input
-                id={maxTokensId}
-                value={maxTokens}
-                onChange={(e) => setMaxTokens(parseInt(e.target.value))}
-                type="number"
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                placeholder="Maximum number of tokens to generate. Enter -1 for no limit."
-              />
-            </div>
-            {/* stop */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                // htmlFor={stopId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Stop Sequences
-              </label>
-              <div className="flex">
-                <form
-                  // id={stopId}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (stopSequence === "") {
-                      return;
-                    }
-                    // check if stopSequence already in stop
-                    if (stop.includes(stopSequence)) {
-                      return;
-                    }
-                    setStop([...stop, stopSequence]);
-                    setStopSequence("");
-                  }}
-                  className="flex w-full gap-2"
-                >
-                  <input
-                    value={stopSequence}
-                    onChange={(e) => setStopSequence(e.target.value)}
-                    type="text"
-                    className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                    placeholder="Stop sequence used to stop generation."
-                  />
-                  <button
-                    type="submit"
-                    disabled={stopSequence === ""}
-                    className="p-1 sm:p-2 focus:outline-none focus:ring-none rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-800 disabled:bg-slate-100 dark:bg-slate-700 dark:hover:bg-slate-600 dark:text-slate-400"
-                  >
-                    <Plus className="w-5 h-5" />
-                  </button>
-                </form>
-              </div>
-              <div className="flex flex-wrap gap-1">
-                {stop.map((stopSequence, index) => (
-                  <div
-                    key={index}
-                    className="text-slate-800 bg-slate-200 rounded-lg text-sm dark:text-slate-400 dark:bg-slate-700"
-                  >
-                    <button
-                      onClick={() => {
-                        if (stop) {
-                          setStop(stop.filter((_, i) => i !== index));
-                        }
-                      }}
-                      className="p-1 sm:p-2 focus:ring-none rounded-lg border border-none focus:border-none flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-400"
-                    >
-                      {stopSequence}
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-            {/* JSON Mode */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                htmlFor={jsonModeId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                JSON Mode
-              </label>
-              <div className="flex items-center gap-2">
-                <input
-                  id={jsonModeId}
-                  checked={jsonMode}
-                  onChange={(e) => setJsonMode(e.target.checked)}
-                  type="checkbox"
-                  className="p-1 sm:p-2 focus:ring-emerald-600 text-emerald-600 rounded-lg border border-slate-200 dark:border-slate-700 dark:bg-slate-700 dark:checked:bg-emerald-600"
-                  placeholder="Enter the model for the OpenAI API"
-                />
-                <label htmlFor={jsonModeId} className="text-sm">
-                  Enabled
-                </label>
-              </div>
-            </div>
-            {/* Stream */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                htmlFor={streamId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Stream
-              </label>
-              <div className="flex items-center gap-2">
-                <input
-                  id={streamId}
-                  checked={stream}
-                  onChange={(e) => setStream(e.target.checked)}
-                  type="checkbox"
-                  className="p-1 sm:p-2 focus:ring-emerald-600 text-emerald-600 rounded-lg border border-slate-200 dark:border-slate-700 dark:bg-slate-700 dark:checked:bg-emerald-600"
-                />
-                <label htmlFor={streamId} className="text-sm">
-                  Enabled
-                </label>
-              </div>
-            </div>
-            {/* Reasoning Effort */}
-            <div className="w-full flex flex-col gap-2">
-              <label
-                htmlFor={reasoningEffortId}
-                className="text-slate-800 dark:text-slate-400 text-sm font-bold"
-              >
-                Reasoning Effort
-              </label>
-              <input
-                id={reasoningEffortId}
-                type="text"
-                value={reasoningEffort ?? ""}
-                onChange={(e) => setReasoningEffort(e.target.value || null)}
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                placeholder="e.g. low, medium, high"
-              />
-            </div>
-          </div>
-          <div>
-            <button
-              className="px-4 py-2 w-full sm:w-auto rounded-lg font-bold bg-emerald-600 hover:bg-emerald-700 dark:hover:bg-emerald-500 text-white focus:outline-none"
-              onClick={() => {
-                save();
-                setSettingsOpen(false);
-              }}
-              ref={saveSettingsButtonRef}
-            >
-              Save
-            </button>
-          </div>
+          <ResponsesParameterForm
+            settings={settings}
+            setSettings={setSettings}
+            onSave={() => setSettingsOpen(false)}
+            modelRef={modelRef}
+          />
         </Dialog.Panel>
       </div>
     </Dialog>
+  );
+};
+
+const RESPONSE_TOOL_EXAMPLES: { label: string; tool: ResponseTool }[] = [
+  {
+    label: "Function",
+    tool: {
+      type: "function",
+      name: "get_weather",
+      description: "Get the weather for a city.",
+      parameters: {
+        type: "object",
+        properties: {
+          city: { type: "string" },
+        },
+        required: ["city"],
+        additionalProperties: false,
+      },
+      strict: true,
+    },
+  },
+  {
+    label: "Web Search Preview",
+    tool: {
+      type: "web_search_preview",
+    },
+  },
+  {
+    label: "Web Search",
+    tool: {
+      type: "web_search",
+    },
+  },
+  {
+    label: "File Search",
+    tool: {
+      type: "file_search",
+      vector_store_ids: [],
+    },
+  },
+  {
+    label: "Code Interpreter",
+    tool: {
+      type: "code_interpreter",
+      container: { type: "auto" },
+    },
+  },
+  {
+    label: "Image Generation",
+    tool: {
+      type: "image_generation",
+    },
+  },
+  {
+    label: "Computer Use",
+    tool: {
+      type: "computer_use_preview",
+      display_width: 1024,
+      display_height: 768,
+      environment: "browser",
+    },
+  },
+  {
+    label: "MCP",
+    tool: {
+      type: "mcp",
+      server_label: "deepwiki",
+      server_url: "https://mcp.deepwiki.com/mcp",
+      require_approval: "never",
+    },
+  },
+  {
+    label: "Custom",
+    tool: {
+      type: "custom",
+      name: "run_tool",
+      description: "Run a custom tool.",
+    },
+  },
+  {
+    label: "Local Shell",
+    tool: {
+      type: "local_shell",
+    },
+  },
+  {
+    label: "Shell",
+    tool: {
+      type: "shell",
+      environment: { type: "container_auto" },
+    },
+  },
+  {
+    label: "Apply Patch",
+    tool: {
+      type: "apply_patch",
+    },
+  },
+];
+
+const stringifyJSON = (value: unknown) => JSON.stringify(value, null, 2);
+
+const parseToolsJSON = (value: string) => {
+  const parsed = JSON.parse(value);
+  const tools = normalizeResponseTools(parsed);
+  if (!Array.isArray(parsed) || tools.length !== parsed.length) {
+    throw new Error("tools must be a JSON array of Responses tool objects.");
+  }
+
+  return tools;
+};
+
+const parseToolChoiceJSON = (value: string) => {
+  const parsed = JSON.parse(value);
+  const toolChoice = normalizeResponseToolChoice(parsed);
+  if (toolChoice === INITIAL_TOOL_CHOICE && parsed !== INITIAL_TOOL_CHOICE) {
+    throw new Error("tool_choice must be auto, none, required, or an object.");
+  }
+
+  return toolChoice;
+};
+
+const ToolSettingsForm = ({
+  tools,
+  setTools,
+  toolChoice,
+  setToolChoice,
+  onSave,
+  toolChoiceRef,
+}: {
+  tools: ResponseTool[];
+  setTools: (tools: ResponseTool[]) => void;
+  toolChoice: ResponseToolChoice;
+  setToolChoice: (toolChoice: ResponseToolChoice) => void;
+  onSave?: () => void;
+  toolChoiceRef?: React.Ref<HTMLSelectElement>;
+}) => {
+  const [toolsJSON, setToolsJSON] = useState(stringifyJSON(tools));
+  const [toolChoiceMode, setToolChoiceMode] = useState(
+    typeof toolChoice === "string" ? toolChoice : "json"
+  );
+  const [toolChoiceJSON, setToolChoiceJSON] = useState(stringifyJSON(toolChoice));
+  const [parseError, setParseError] = useState<string | null>(null);
+  const { theme } = useTheme();
+  const dirty =
+    toolsJSON !== stringifyJSON(tools) ||
+    toolChoiceJSON !== stringifyJSON(toolChoice);
+
+  useEffect(() => {
+    setToolsJSON(stringifyJSON(tools));
+  }, [tools]);
+
+  useEffect(() => {
+    setToolChoiceMode(typeof toolChoice === "string" ? toolChoice : "json");
+    setToolChoiceJSON(stringifyJSON(toolChoice));
+  }, [toolChoice]);
+
+  const addToolExample = (tool: ResponseTool) => {
+    try {
+      const parsedTools = parseToolsJSON(toolsJSON);
+      setToolsJSON(stringifyJSON([...parsedTools, tool]));
+      setParseError(null);
+    } catch (error) {
+      setParseError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const save = () => {
+    try {
+      const nextTools = parseToolsJSON(toolsJSON);
+      const nextToolChoice =
+        toolChoiceMode === "json"
+          ? parseToolChoiceJSON(toolChoiceJSON)
+          : normalizeResponseToolChoice(toolChoiceMode);
+      setTools(nextTools);
+      setToolChoice(nextToolChoice);
+      setParseError(null);
+      onSave?.();
+    } catch (error) {
+      setParseError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const reset = () => {
+    setToolsJSON(stringifyJSON(tools));
+    setToolChoiceMode(typeof toolChoice === "string" ? toolChoice : "json");
+    setToolChoiceJSON(stringifyJSON(toolChoice));
+    setParseError(null);
+  };
+
+  return (
+    <div className="w-full h-full p-4 gap-2 flex flex-col">
+      <div>
+        <div className="flex justify-between">
+          <h1 className="font-bold text-lg">Tools</h1>
+        </div>
+        <p className="text-slate-500 dark:text-slate-400">
+          Configure Responses tools and tool_choice.
+        </p>
+      </div>
+      <div className="flex flex-col gap-4 py-4 overflow-y-auto px-2 -mx-2">
+        <SelectInput
+          label="tool_choice"
+          value={toolChoiceMode}
+          onChange={(value) => {
+            setToolChoiceMode(value);
+            if (value !== "json") {
+              setToolChoiceJSON(stringifyJSON(value));
+            }
+          }}
+          options={[
+            { label: "auto", value: "auto" },
+            { label: "none", value: "none" },
+            { label: "required", value: "required" },
+            { label: "JSON object", value: "json" },
+          ]}
+          selectRef={toolChoiceRef}
+        />
+        {toolChoiceMode === "json" && (
+          <JsonInput
+            label="tool_choice JSON"
+            value={toolChoiceJSON}
+            onChange={setToolChoiceJSON}
+            placeholder='{ "type": "function", "name": "get_weather" }'
+            theme={theme}
+          />
+        )}
+        <div className="flex flex-col gap-2">
+          <label className="text-slate-800 dark:text-slate-400 text-sm font-bold">
+            Add example tool
+          </label>
+          <div className="flex flex-wrap gap-2">
+            {RESPONSE_TOOL_EXAMPLES.map((example) => (
+              <button
+                key={example.label}
+                onClick={() => addToolExample(example.tool)}
+                className="px-2 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-sm font-bold"
+              >
+                {example.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <JsonInput
+          label="tools"
+          value={toolsJSON}
+          onChange={setToolsJSON}
+          placeholder='[{ "type": "web_search_preview" }]'
+          theme={theme}
+        />
+        {parseError && (
+          <div className="text-sm text-red-600 dark:text-red-400">
+            {parseError}
+          </div>
+        )}
+      </div>
+      <div className="flex gap-2">
+        <button
+          className="p-2 px-4 w-full sm:w-auto rounded-lg disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-800 dark:disabled:text-slate-400 bg-emerald-600 text-white font-bold hover:bg-emerald-700 dark:hover:bg-emerald-500 focus:outline-none"
+          onClick={save}
+          disabled={!dirty}
+        >
+          Save
+        </button>
+        <button
+          onClick={reset}
+          className="p-2 px-4 w-full sm:w-auto rounded-lg disabled:bg-slate-100 dark:disabled:bg-slate-500 disabled:text-slate-400 dark:disabled:text-slate-800 bg-slate-200 text-slate-800 font-bold hover:bg-slate-300 focus:outline-none"
+          disabled={!dirty && !parseError}
+        >
+          Reset
+        </button>
+      </div>
+    </div>
   );
 };
 
@@ -2414,249 +2947,18 @@ const ToolSettings = ({
   toolChoice,
   setToolChoice,
 }: {
-  tools: ResponseFunctionTool[];
-  setTools: (tools: ResponseFunctionTool[]) => void;
+  tools: ResponseTool[];
+  setTools: (tools: ResponseTool[]) => void;
   toolChoice: ResponseToolChoice;
   setToolChoice: (toolChoice: ResponseToolChoice) => void;
 }) => {
-  const [currentToolChoice, setCurrentToolChoice] =
-    useState<ResponseToolChoice>(toolChoice);
-  const [currentTools, setCurrentTools] = useState<
-    { name: string; description: string; parameters: string }[]
-  >(
-    tools.map((tool) => ({
-      name: tool.name,
-      description: tool.description ?? "",
-      parameters: JSON.stringify(tool.parameters, null, 2) ?? "",
-    }))
-  );
-  const { theme } = useTheme();
-  const saveToolSettings = () => {
-    const tools_parsed = currentTools.map((tool) => ({
-      type: "function" as const,
-      name: tool.name,
-      description: tool.description,
-      parameters: JSON.parse(tool.parameters),
-    }));
-    setTools(tools_parsed);
-    setToolChoice(currentToolChoice);
-  };
-  useEffect(() => {
-    setCurrentTools(
-      tools.map((tool) => ({
-        name: tool.name,
-        description: tool.description ?? "",
-        parameters: JSON.stringify(tool.parameters, null, 2) ?? "",
-      }))
-    );
-  }, [tools]);
-  useEffect(() => {
-    setCurrentToolChoice(toolChoice);
-  }, [toolChoice]);
-  const reset = () => {
-    setCurrentTools(
-      tools.map((tool) => ({
-        name: tool.name,
-        description: tool.description ?? "",
-        parameters: JSON.stringify(tool.parameters, null, 2) ?? "",
-      }))
-    );
-    setCurrentToolChoice(toolChoice);
-  };
-
   return (
-    <>
-      <div className="w-full h-full p-4 gap-2 flex flex-col">
-        <div>
-          <div className="flex justify-between">
-            <h1 className="font-bold text-lg">Tools</h1>
-          </div>
-          <p className="text-slate-500">Configure tools.</p>
-        </div>
-        <div className="flex flex-col gap-4 py-4 overflow-y-auto px-2 -mx-2">
-          <div className="flex flex-col gap-2">
-            <label className="text-slate-800 dark:text-slate-400 text-sm font-bold">
-              Tool Choice
-            </label>
-            <select
-              value={
-                typeof currentToolChoice === "string"
-                  ? currentToolChoice
-                  : `tool:${currentToolChoice.name}`
-              }
-              onChange={(e) => {
-                if (e.target.value.startsWith("tool:")) {
-                  setCurrentToolChoice({
-                    type: "function",
-                    name: e.target.value.split(":")[1],
-                  });
-                } else {
-                  if (e.target.value === "auto") {
-                    setCurrentToolChoice("auto");
-                  } else {
-                    setCurrentToolChoice("none");
-                  }
-                }
-              }}
-              className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-            >
-              <option value="auto">Auto</option>
-              <option value="none">None</option>
-              {currentTools.map((tool) => (
-                <option key={tool.name} value={`tool:${tool.name}`}>
-                  Tool: {tool.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="flex flex-col gap-2">
-            <label className="text-slate-800 dark:text-slate-400 text-sm font-bold">
-              Tools
-            </label>
-            <ul className="flex flex-col gap-2">
-              {currentTools.map((tool, index) => (
-                <li
-                  key={index}
-                  className="flex flex-col ring ring-slate-200 rounded-lg group-hover:ring-slate-300 dark:group-hover:ring-slate-600 dark:ring-slate-700 bg-white dark:bg-slate-900 focus-within:group-hover:ring-emerald-600 focus-within:ring-emerald-600 focus-within:ring-1 sm:focus-within:ring-2 overflow-hidden dark:focus-within:ring-emerald-600 dark:group-hover:focus-within:ring-emerald-600"
-                >
-                  <div className="flex flex-col relative">
-                    <div className="flex flex-col bg-slate-100 border-b border-slate-300 p-2 dark:bg-slate-900 dark:border-slate-700">
-                      <div className="flex justify-between">
-                        <input
-                          className="border-none focus:ring-0 focus:border-none bg-transparent p-0 flex-1"
-                          value={tool.name}
-                          onChange={(e) => {
-                            setCurrentTools(
-                              currentTools.map((t, i) =>
-                                i === index
-                                  ? {
-                                      ...t,
-                                      name: e.target.value,
-                                    }
-                                  : t
-                              )
-                            );
-                          }}
-                          placeholder="Tool name"
-                          autoFocus={tool.name === ""}
-                        />
-                        <button
-                          onClick={() => {
-                            setCurrentTools(
-                              currentTools.filter((_, i) => i !== index)
-                            );
-                          }}
-                          className="p-1 bg-transparent border-none focus:border-none focus:ring-0"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                      <ResizeableTextarea
-                        className="border-none focus:ring-0 focus:border-none resize-none bg-transparent p-0"
-                        value={tool.description}
-                        onChange={(
-                          e: React.ChangeEvent<HTMLTextAreaElement>
-                        ) => {
-                          setCurrentTools(
-                            currentTools.map((t, i) =>
-                              i === index
-                                ? {
-                                    ...t,
-                                    description: e.target.value,
-                                  }
-                                : t
-                            )
-                          );
-                        }}
-                        placeholder="Tool description"
-                      />
-                    </div>
-                    <div className="flex flex-col">
-                      <code className="whitespace-pre-wrap w-full rounded-lg">
-                        <CodeMirror
-                          basicSetup={{
-                            lineNumbers: false,
-                            foldGutter: false,
-                            highlightActiveLine: false,
-                            highlightSelectionMatches: false,
-                          }}
-                          className="rounded-lg p-0 bg-white dark:bg-slate-900 text-base"
-                          extensions={[json()]}
-                          value={tool.parameters}
-                          placeholder="Tool parameters (OpenAPI JSON)"
-                          theme={theme === "dark" ? "dark" : "light"}
-                          onChange={(value) => {
-                            setCurrentTools(
-                              currentTools.map((t, i) =>
-                                i === index ? { ...t, parameters: value } : t
-                              )
-                            );
-                          }}
-                        />
-                      </code>
-                    </div>
-                  </div>
-                </li>
-              ))}
-            </ul>
-            <button
-              onClick={() =>
-                setCurrentTools([
-                  ...currentTools,
-                  {
-                    name: "",
-                    description: "",
-                    parameters: "{}",
-                  },
-                ])
-              }
-              className="px-2 py-1 sm:py-4 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-2 w-full font-bold"
-            >
-              <PlusCircle className="w-5 h-5" />
-              Add Tool
-            </button>
-          </div>
-        </div>
-        <div className="flex gap-2">
-          <button
-            className="p-2 px-4 w-full sm:w-auto rounded-lg disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-800 dark:disabled:text-slate-400 bg-emerald-600 text-white font-bold hover:bg-emerald-700 dark:hover:bg-emerald-500 focus:outline-none"
-            onClick={() => {
-              saveToolSettings();
-            }}
-            disabled={
-              currentTools.length === tools.length &&
-              currentTools.every(
-                (tool, index) =>
-                  tool.name === tools[index].name &&
-                  tool.description === tools[index].description &&
-                  tool.parameters ===
-                    JSON.stringify(tools[index].parameters, null, 2)
-              ) &&
-              currentToolChoice === toolChoice
-            }
-          >
-            Save
-          </button>
-          <button
-            onClick={reset}
-            className="p-2 px-4 w-full sm:w-auto rounded-lg disabled:bg-slate-100 dark:disabled:bg-slate-500 disabled:text-slate-400 dark:disabled:text-slate-800 bg-slate-200 text-slate-800 font-bold hover:bg-slate-300 focus:outline-none"
-            disabled={
-              currentTools.length === tools.length &&
-              currentTools.every(
-                (tool, index) =>
-                  tool.name === tools[index].name &&
-                  tool.description === tools[index].description &&
-                  tool.parameters ===
-                    JSON.stringify(tools[index].parameters, null, 2)
-              ) &&
-              currentToolChoice === toolChoice
-            }
-          >
-            Reset
-          </button>
-        </div>
-      </div>
-    </>
+    <ToolSettingsForm
+      tools={tools}
+      setTools={setTools}
+      toolChoice={toolChoice}
+      setToolChoice={setToolChoice}
+    />
   );
 };
 
@@ -2668,34 +2970,15 @@ const ToolSettingsDialog = ({
   settingsOpen,
   setSettingsOpen,
 }: {
-  tools: ResponseFunctionTool[];
-  setTools: (tools: ResponseFunctionTool[]) => void;
+  tools: ResponseTool[];
+  setTools: (tools: ResponseTool[]) => void;
   toolChoice: ResponseToolChoice;
   setToolChoice: (toolChoice: ResponseToolChoice) => void;
   settingsOpen: boolean;
   setSettingsOpen: (open: boolean) => void;
 }) => {
   const toolChoiceRef = useRef<HTMLSelectElement | null>(null);
-  const [currentTools, setCurrentTools] = useState<
-    { name: string; description: string; parameters: string }[]
-  >(
-    tools.map((tool) => ({
-      name: tool.name,
-      description: tool.description ?? "",
-      parameters: JSON.stringify(tool.parameters, null, 2) ?? "",
-    }))
-  );
-  const { theme } = useTheme();
-  const saveToolSettings = () => {
-    const tools_parsed = currentTools.map((tool) => ({
-      type: "function" as const,
-      name: tool.name,
-      description: tool.description,
-      parameters: JSON.parse(tool.parameters),
-    }));
-    setTools(tools_parsed);
-    setSettingsOpen(false);
-  };
+
   return (
     <Dialog
       open={settingsOpen}
@@ -2705,8 +2988,8 @@ const ToolSettingsDialog = ({
     >
       <div className="fixed inset-0 bg-black/30" aria-hidden="true" />
       <div className="fixed inset-0 flex w-screen items-start sm:items-center justify-center p-0 sm:p-4 max-h-dvh">
-        <Dialog.Panel className="shadow-xl rounded-b-lg sm:rounded-lg border max-w-none sm:max-w-xl w-full bg-white dark:bg-slate-900 p-4 gap-2 flex flex-col max-h-dvh">
-          <div>
+        <Dialog.Panel className="shadow-xl rounded-b-lg sm:rounded-lg border max-w-none sm:max-w-xl w-full bg-white dark:bg-slate-900 p-0 gap-2 flex flex-col max-h-dvh">
+          <div className="p-4 pb-0">
             <div className="flex justify-between">
               <Dialog.Title className="font-bold text-lg">Tools</Dialog.Title>
               <button
@@ -2717,164 +3000,17 @@ const ToolSettingsDialog = ({
               </button>
             </div>
             <Dialog.Description className="text-slate-500 dark:text-slate-400">
-              Configure tools.
+              Configure Responses tools and tool_choice.
             </Dialog.Description>
           </div>
-          <div className="flex flex-col gap-4 py-4 overflow-y-auto px-2 -mx-2">
-            <div className="flex flex-col gap-2">
-              <label className="text-slate-800 dark:text-slate-400 text-sm font-bold">
-                Tool Choice
-              </label>
-              <select
-                value={
-                  typeof toolChoice === "string"
-                    ? toolChoice
-                    : `tool:${toolChoice.name}`
-                }
-                onChange={(e) => {
-                  if (e.target.value.startsWith("tool:")) {
-                    setToolChoice({
-                      type: "function",
-                      name: e.target.value.split(":")[1],
-                    });
-                  } else {
-                    if (e.target.value === "auto") {
-                      setToolChoice("auto");
-                    } else {
-                      setToolChoice("none");
-                    }
-                  }
-                }}
-                className="w-full p-1 sm:p-2 focus:ring-emerald-600 focus:ring-1 sm:focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-900"
-                ref={toolChoiceRef}
-              >
-                <option value="auto">Auto</option>
-                <option value="none">None</option>
-                {currentTools.map((tool) => (
-                  <option key={tool.name} value={`tool:${tool.name}`}>
-                    Tool: {tool.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="flex flex-col gap-2">
-              <label className="text-slate-800 dark:text-slate-400 text-sm font-bold">
-                Tools
-              </label>
-              <ul className="flex flex-col gap-2">
-                {currentTools.map((tool, index) => (
-                  <li
-                    key={index}
-                    className="flex flex-col ring ring-slate-200 rounded-lg group-hover:ring-slate-300 dark:group-hover:ring-slate-600 dark:ring-slate-700 bg-white dark:bg-slate-900 focus-within:group-hover:ring-emerald-600 focus-within:ring-emerald-600 focus-within:ring-1 sm:focus-within:ring-2 overflow-hidden dark:focus-within:ring-emerald-600 dark:group-hover:focus-within:ring-emerald-600"
-                  >
-                    <div className="flex flex-col relative">
-                      <div className="flex flex-col bg-slate-100 border-b border-slate-300 p-2 dark:bg-slate-900 dark:border-slate-700">
-                        <div className="flex justify-between">
-                          <input
-                            className="border-none focus:ring-0 focus:border-none bg-transparent p-0 flex-1"
-                            value={tool.name}
-                            onChange={(e) => {
-                              setCurrentTools(
-                                currentTools.map((t, i) =>
-                                  i === index
-                                    ? {
-                                        ...t,
-                                        name: e.target.value,
-                                      }
-                                    : t
-                                )
-                              );
-                            }}
-                            placeholder="Tool name"
-                            autoFocus={tool.name === ""}
-                          />
-                          <button
-                            onClick={() => {
-                              setCurrentTools(
-                                currentTools.filter((_, i) => i !== index)
-                              );
-                            }}
-                            className="p-1 bg-transparent border-none focus:border-none focus:ring-0"
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        </div>
-                        <ResizeableTextarea
-                          className="border-none focus:ring-0 focus:border-none resize-none bg-transparent p-0"
-                          value={tool.description}
-                          onChange={(
-                            e: React.ChangeEvent<HTMLTextAreaElement>
-                          ) => {
-                            setCurrentTools(
-                              currentTools.map((t, i) =>
-                                i === index
-                                  ? {
-                                      ...t,
-                                      description: e.target.value,
-                                    }
-                                  : t
-                              )
-                            );
-                          }}
-                          placeholder="Tool description"
-                        />
-                      </div>
-                      <div className="flex flex-col">
-                        <code className="whitespace-pre-wrap w-full rounded-lg">
-                          <CodeMirror
-                            basicSetup={{
-                              lineNumbers: false,
-                              foldGutter: false,
-                              highlightActiveLine: false,
-                              highlightSelectionMatches: false,
-                            }}
-                            className="rounded-lg p-0 bg-white dark:bg-slate-800 text-base"
-                            extensions={[json()]}
-                            value={tool.parameters}
-                            placeholder="Tool parameters (OpenAPI JSON)"
-                            theme={theme === "dark" ? "dark" : "light"}
-                            onChange={(value) => {
-                              setCurrentTools(
-                                currentTools.map((t, i) =>
-                                  i === index ? { ...t, parameters: value } : t
-                                )
-                              );
-                            }}
-                          />
-                        </code>
-                      </div>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-              <button
-                onClick={() =>
-                  setCurrentTools([
-                    ...currentTools,
-                    {
-                      name: "",
-                      description: "",
-                      parameters: "{}",
-                    },
-                  ])
-                }
-                className="px-2 py-1 sm:py-4 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-2 w-full font-bold"
-              >
-                <PlusCircle className="w-5 h-5" />
-                Add Tool
-              </button>
-            </div>
-          </div>
-          <div>
-            <button
-              className="px-4 py-2 w-full sm:w-auto rounded-lg font-bold bg-emerald-600 hover:bg-emerald-700 dark:hover:bg-emerald-500 text-white focus:outline-none"
-              onClick={() => {
-                saveToolSettings();
-              }}
-            >
-              Save
-            </button>
-          </div>
+          <ToolSettingsForm
+            tools={tools}
+            setTools={setTools}
+            toolChoice={toolChoice}
+            setToolChoice={setToolChoice}
+            onSave={() => setSettingsOpen(false)}
+            toolChoiceRef={toolChoiceRef}
+          />
         </Dialog.Panel>
       </div>
     </Dialog>
@@ -2888,7 +3024,7 @@ const getCopyUrl = ({
   settings,
 }: {
   messages: PlaygroundMessage[];
-  tools: ResponseFunctionTool[];
+  tools: ResponseTool[];
   toolChoice: ResponseToolChoice;
   settings: Settings;
 }) => {
@@ -3283,10 +3419,10 @@ const getInitialMessagesFromParams = (params: URLSearchParams) => {
 
 const getInitialToolsFromParams = (params: URLSearchParams) => {
   const initialToolsParam = params.get("tools");
-  let initialTools = INITIAL_TOOLS;
+  let initialTools: ResponseTool[] = INITIAL_TOOLS;
   if (initialToolsParam) {
     try {
-      initialTools = JSON.parse(initialToolsParam);
+      initialTools = normalizeResponseTools(JSON.parse(initialToolsParam));
     } catch (error) {
       console.error("Error parsing initialTools query parameter:", error);
     }
@@ -3296,10 +3432,12 @@ const getInitialToolsFromParams = (params: URLSearchParams) => {
 
 const getInitialToolChoiceFromParams = (params: URLSearchParams) => {
   const initialToolChoiceParam = params.get("tool_choice");
-  let initialToolChoice = INITIAL_TOOL_CHOICE;
+  let initialToolChoice: ResponseToolChoice = INITIAL_TOOL_CHOICE;
   if (initialToolChoiceParam) {
     try {
-      initialToolChoice = JSON.parse(initialToolChoiceParam);
+      initialToolChoice = normalizeResponseToolChoice(
+        JSON.parse(initialToolChoiceParam)
+      );
     } catch (error) {
       console.error("Error parsing initialToolChoice query parameter:", error);
     }
@@ -3309,13 +3447,13 @@ const getInitialToolChoiceFromParams = (params: URLSearchParams) => {
 
 const getInitialSettingsFromParams = (params: URLSearchParams) => {
   const initialSettingsParam = params.get("settings");
-  let initialSettings = INITIAL_SETTINGS;
+  let initialSettings: Settings = INITIAL_SETTINGS;
   if (initialSettingsParam) {
     try {
-      initialSettings = {
+      initialSettings = normalizeSettings({
         ...initialSettings,
         ...JSON.parse(initialSettingsParam),
-      };
+      });
     } catch (error) {
       console.error("Error parsing initialSettings query parameter:", error);
     }
@@ -3328,7 +3466,7 @@ export default function Home() {
   const [messages, setMessages] = useState<PlaygroundMessage[]>(
     getInitialMessagesFromParams(queryParams)
   );
-  const [tools, setTools] = useState<ResponseFunctionTool[]>(
+  const [tools, setTools] = useState<ResponseTool[]>(
     getInitialToolsFromParams(queryParams)
   );
   const [toolChoice, setToolChoice] = useState<ResponseToolChoice>(
@@ -3628,37 +3766,24 @@ export default function Home() {
               )}
               {tools.length > 0 && (
                 <select
-                  value={
-                    typeof toolChoice === "string"
-                      ? toolChoice
-                      : `tool:${toolChoice.name}`
-                  }
+                  value={typeof toolChoice === "string" ? toolChoice : "json"}
                   onChange={(e) => {
-                    if (e.target.value.startsWith("tool:")) {
-                      setToolChoice({
-                        type: "function",
-                        name: e.target.value.split(":")[1],
-                      });
-                    } else {
-                      if (e.target.value === "auto") {
-                        setToolChoice("auto");
-                      } else {
-                        setToolChoice("none");
-                      }
+                    if (
+                      e.target.value === "auto" ||
+                      e.target.value === "none" ||
+                      e.target.value === "required"
+                    ) {
+                      setToolChoice(e.target.value);
                     }
                   }}
                   className="w-auto min-w-[14rem] p-1 sm:p-2 focus:ring-emerald-600 focus:ring-2 rounded-lg border border-slate-200 focus:border-slate-200 dark:border-slate-700 dark:focus:border-slate-700 dark:bg-slate-800"
                 >
                   <option value="auto">Auto</option>
                   <option value="none">None</option>
-                  {tools.map((tool) => (
-                    <option
-                      key={tool.name}
-                      value={`tool:${tool.name}`}
-                    >
-                      Tool: {tool.name}
-                    </option>
-                  ))}
+                  <option value="required">Required</option>
+                  {typeof toolChoice !== "string" && (
+                    <option value="json">Custom tool_choice</option>
+                  )}
                 </select>
               )}
               {completionMetrics && (

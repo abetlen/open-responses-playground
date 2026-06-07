@@ -9,7 +9,9 @@ It is based on [`abetlen/open-chat-playground`](https://github.com/abetlen/open-
 It supports:
 
 - Markdown rendering.
-- Function tool definitions and function call display.
+- Responses create parameter controls.
+- Raw Responses tools and `tool_choice` JSON.
+- Function call display.
 - Image input content.
 - Custom base URLs for compatible Responses API servers.
 - Dark mode.
